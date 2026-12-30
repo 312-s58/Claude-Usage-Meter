@@ -1,0 +1,84 @@
+name: Test and release
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  widget:
+    name: ${{ matrix.windows }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # GitHub has no regular Windows 10 or 11 machines. Server 2022 is built on Windows 10, Server 2025 on Windows 11.
+          - windows: Windows Server 2022
+            runner: windows-2022
+          - windows: Windows Server 2025
+            runner: windows-2025
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Claude Code
+        shell: powershell
+        run: irm https://claude.ai/install.ps1 | iex
+      - name: Test the widget
+        shell: powershell
+        run: .\tests\run.ps1 -TestMachine
+
+  release:
+    name: Publish the release
+    needs: widget
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    concurrency:
+      group: release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+      # There is only ever one release. The new one is published before the others are deleted,
+      # so the download link keeps working.
+      - name: Publish this version and delete every other release
+        id: publish
+        shell: bash
+        run: |
+          if [ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" != "$GITHUB_SHA" ]; then
+            echo "main already has a newer version, which gets its own run"
+            exit 0
+          fi
+          tag="$(date -u +%Y.%m.%d-%H%M%S)"
+          {
+            echo "Download \`ClaudeUsageWidget.exe\` below and open it. Windows may warn you because the file is not signed."
+            echo
+            echo "You need Windows 11, or Windows 10 version 1809 or newer, plus Claude Code and a paid Claude plan."
+            echo
+            echo "Unofficial project, not made or supported by Anthropic."
+            echo
+            echo "Free to use, at home and at work. Not for sale. See the [license](https://github.com/$GH_REPO/blob/main/LICENSE.md)."
+          } > notes.md
+          gh release create "$tag" ClaudeUsageWidget.exe --target "$GITHUB_SHA" --latest \
+            --title "Claude usage widget" --notes-file notes.md
+          gh release list --limit 100 --json tagName --jq '.[].tagName' | while read -r other; do
+            if [ "$other" != "$tag" ]; then gh release delete "$other" --cleanup-tag --yes < /dev/null; fi
+          done
+          echo "done=yes" >> "$GITHUB_OUTPUT"
+      - name: Delete finished runs of other versions
+        if: steps.publish.outputs.done == 'yes'
+        shell: bash
+        run: |
+          gh run list --limit 200 --json databaseId,status --jq '.[] | select(.status == "completed") | .databaseId' | while read -r run; do
+            if [ "$run" != "$GITHUB_RUN_ID" ]; then
+              gh run delete "$run" < /dev/null || echo "::warning::Could not delete run $run"
+            fi
+          done
